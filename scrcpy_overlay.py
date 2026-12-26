@@ -143,6 +143,37 @@ class PAINTSTRUCT(ctypes.Structure):
     ]
 
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", wintypes.BYTE),
+        ("BlendFlags", wintypes.BYTE),
+        ("SourceConstantAlpha", wintypes.BYTE),
+        ("AlphaFormat", wintypes.BYTE),
+    ]
+
+
+SRCCOPY = 0x00CC0020
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+
+
 # 64-bit safe 签名
 user32.DefWindowProcW.argtypes = [
     wintypes.HWND,
@@ -290,6 +321,54 @@ gdi32.Polygon.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.c
 gdi32.Polygon.restype = wintypes.BOOL
 gdi32.GetStockObject.argtypes = [ctypes.c_int]
 gdi32.GetStockObject.restype = wintypes.HGDIOBJ
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+gdi32.CreateDIBSection.argtypes = [
+    wintypes.HDC,
+    ctypes.c_void_p,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p),
+    wintypes.HANDLE,
+    wintypes.DWORD,
+]
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.CreateRoundRectRgn.argtypes = [
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+]
+gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+user32.SetWindowRgn.restype = ctypes.c_int
+user32.UpdateLayeredWindow.argtypes = [
+    wintypes.HWND,
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.POINT),
+    ctypes.POINTER(wintypes.SIZE),
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.POINT),
+    wintypes.COLORREF,
+    ctypes.POINTER(BLENDFUNCTION),
+    wintypes.DWORD,
+]
+user32.UpdateLayeredWindow.restype = wintypes.BOOL
 
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
@@ -713,7 +792,7 @@ class TriStateSwitchWindow:
         self.visible: bool = False
         self.pin_mode: int = 0  # 0=auto, 1=pin, 2=pin+topmost
         self._last_rect: Optional[Tuple[int, int, int, int]] = None
-        self._last_abgr: Optional[int] = None
+        self._last_render_key: Optional[Tuple[int, int, int, int, int, int, int]] = None
         self._last_topmost: Optional[bool] = None
         self._ensure_window()
 
@@ -733,10 +812,10 @@ class TriStateSwitchWindow:
                 hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
                 rc = wintypes.RECT()
                 user32.GetClientRect(hwnd, ctypes.byref(rc))
-                # 透明黑底供 DWM 亚克力合成
-                user32.FillRect(hdc, ctypes.byref(rc), gdi32.GetStockObject(4))
                 if inst is not None:
                     inst._paint_symbol(hdc, rc.right - rc.left, rc.bottom - rc.top)
+                else:
+                    user32.FillRect(hdc, ctypes.byref(rc), gdi32.GetStockObject(4))
                 user32.EndPaint(hwnd, ctypes.byref(ps))
                 return 0
             if msg == WM_DESTROY:
@@ -756,53 +835,181 @@ class TriStateSwitchWindow:
         user32.RegisterClassExW(ctypes.byref(wc))
         cls._class_registered = True
 
-    def _paint_symbol(self, hdc: int, w: int, h: int) -> None:
-        cx, cy = w // 2, h // 2
+    def _render_layered(self, x: int, y: int, w: int, h: int, bg_r: int, bg_g: int, bg_b: int, bg_a: int) -> None:
+        """
+        使用 WS_EX_LAYERED + UpdateLayeredWindow 绘制 32 位预乘 ARGB 抗锯齿圆角胶囊与三态图标：
+        彻底规避 Win11 DWM 小尺寸圆角九宫格阴影重叠造成的十字形暗痕，同时保证图标在所有版本下清晰显示。
+        """
+        if not self.hwnd or w <= 0 or h <= 0:
+            return
+
+        buf = bytearray(w * h * 4)
+        cx = (w - 1) * 0.5
+        cy = (h - 1) * 0.5
+        rad = min(h * 0.5 - 0.5, 9.0)
+        hx = max(0.0, w * 0.5 - rad - 0.5)
+        hy = max(0.0, h * 0.5 - rad - 0.5)
+
+        # 1. 抗锯齿圆角胶囊背景 + 极淡 1px 柔光描边
+        for py in range(h):
+            dy = abs(py - cy) - hy
+            qy = dy if dy > 0.0 else 0.0
+            row_off = py * w * 4
+            for px in range(w):
+                dx = abs(px - cx) - hx
+                qx = dx if dx > 0.0 else 0.0
+                # 圆角矩形有向距离场（内部 < 0，边缘 = 0）
+                out_d = (qx * qx + qy * qy) ** 0.5
+                in_d = min(max(dx, dy), 0.0)
+                sdf = out_d + in_d - rad
+                cov = max(0.0, min(1.0, 0.5 - sdf))
+                if cov <= 0.0:
+                    continue
+                # 边缘 1px 极淡白色描边提亮轮廓
+                border_w = max(0.0, min(1.0, 1.0 - abs(sdf + 0.6)))
+                a_f = (bg_a / 255.0) * cov
+                b_a_f = 0.22 * border_w * cov
+                out_a = a_f + b_a_f * (1.0 - a_f)
+                if out_a <= 0.0:
+                    continue
+                # 预乘合成（底色 + 白色描边）
+                pm_r = (bg_r / 255.0) * a_f + 1.0 * b_a_f * (1.0 - a_f)
+                pm_g = (bg_g / 255.0) * a_f + 1.0 * b_a_f * (1.0 - a_f)
+                pm_b = (bg_b / 255.0) * a_f + 1.0 * b_a_f * (1.0 - a_f)
+                idx = row_off + px * 4
+                buf[idx] = max(0, min(255, int(round(pm_b * 255))))
+                buf[idx + 1] = max(0, min(255, int(round(pm_g * 255))))
+                buf[idx + 2] = max(0, min(255, int(round(pm_r * 255))))
+                buf[idx + 3] = max(0, min(255, int(round(out_a * 255))))
+
+        def _blend_icon_px(px: int, py: int, cr: int, cg: int, cb: int, cov: float) -> None:
+            if cov <= 0.0 or px < 0 or py < 0 or px >= w or py >= h:
+                return
+            sa = max(0.0, min(1.0, cov))
+            idx = (py * w + px) * 4
+            db = buf[idx] / 255.0
+            dg = buf[idx + 1] / 255.0
+            dr = buf[idx + 2] / 255.0
+            da = buf[idx + 3] / 255.0
+            inv = 1.0 - sa
+            out_b = (cb / 255.0) * sa + db * inv
+            out_g = (cg / 255.0) * sa + dg * inv
+            out_r = (cr / 255.0) * sa + dr * inv
+            out_a = sa + da * inv
+            buf[idx] = max(0, min(255, int(round(out_b * 255))))
+            buf[idx + 1] = max(0, min(255, int(round(out_g * 255))))
+            buf[idx + 2] = max(0, min(255, int(round(out_r * 255))))
+            buf[idx + 3] = max(0, min(255, int(round(out_a * 255))))
+
+        # 2. 叠加抗锯齿三态图标
         if self.pin_mode == 0:
-            # 状态 0：极淡空心小圆环（自动收起）
-            pen = gdi32.CreatePen(0, 2, rgb_to_colorref(225, 236, 250))
-            old_pen = gdi32.SelectObject(hdc, pen)
-            old_brush = gdi32.SelectObject(hdc, gdi32.GetStockObject(5))  # NULL_BRUSH
-            r = 5
-            gdi32.Ellipse(hdc, cx - r, cy - r, cx + r, cy + r)
-            gdi32.SelectObject(hdc, old_brush)
-            gdi32.SelectObject(hdc, old_pen)
-            gdi32.DeleteObject(pen)
+            # 状态 0：清透空心小圆环 ○（自动收起）
+            cr, cg, cb = 240, 248, 255
+            r_mid = 5.0
+            half_thick = 0.95
+            for py in range(h):
+                dy = py - cy
+                if abs(dy) > r_mid + half_thick + 1.2:
+                    continue
+                for px in range(w):
+                    dx = px - cx
+                    if abs(dx) > r_mid + half_thick + 1.2:
+                        continue
+                    dist = abs((dx * dx + dy * dy) ** 0.5 - r_mid)
+                    cov = max(0.0, min(1.0, (half_thick + 0.65 - dist) / 1.1))
+                    if cov > 0.0:
+                        _blend_icon_px(px, py, cr, cg, cb, cov)
         elif self.pin_mode == 1:
-            # 状态 1：柔和实心圆点（仅固定不置顶）
-            col = rgb_to_colorref(96, 178, 255)
-            pen = gdi32.CreatePen(0, 1, col)
-            brush = gdi32.CreateSolidBrush(col)
-            old_pen = gdi32.SelectObject(hdc, pen)
-            old_brush = gdi32.SelectObject(hdc, brush)
-            r = 5
-            gdi32.Ellipse(hdc, cx - r, cy - r, cx + r, cy + r)
-            gdi32.SelectObject(hdc, old_brush)
-            gdi32.SelectObject(hdc, old_pen)
-            gdi32.DeleteObject(brush)
-            gdi32.DeleteObject(pen)
+            # 状态 1：柔和实心圆点 ●（仅固定不置顶）
+            cr, cg, cb = 96, 178, 255
+            r_dot = 5.2
+            for py in range(h):
+                dy = py - cy
+                if abs(dy) > r_dot + 1.2:
+                    continue
+                for px in range(w):
+                    dx = px - cx
+                    if abs(dx) > r_dot + 1.2:
+                        continue
+                    dist = (dx * dx + dy * dy) ** 0.5
+                    cov = max(0.0, min(1.0, (r_dot + 0.55 - dist) / 1.1))
+                    if cov > 0.0:
+                        _blend_icon_px(px, py, cr, cg, cb, cov)
         else:
-            # 状态 2：清亮向上小三角（固定且置顶）
-            col = rgb_to_colorref(255, 255, 255)
-            pen = gdi32.CreatePen(0, 1, col)
-            brush = gdi32.CreateSolidBrush(col)
-            old_pen = gdi32.SelectObject(hdc, pen)
-            old_brush = gdi32.SelectObject(hdc, brush)
-            pts = (wintypes.POINT * 3)(
-                wintypes.POINT(cx, cy - 6),
-                wintypes.POINT(cx - 6, cy + 5),
-                wintypes.POINT(cx + 6, cy + 5),
-            )
-            gdi32.Polygon(hdc, pts, 3)
-            gdi32.SelectObject(hdc, old_brush)
-            gdi32.SelectObject(hdc, old_pen)
-            gdi32.DeleteObject(brush)
-            gdi32.DeleteObject(pen)
+            # 状态 2：清亮向上小三角 ▲（固定且置顶），2x2 超采样抗锯齿
+            cr, cg, cb = 255, 255, 255
+            ax, ay = cx, cy - 5.6
+            bx, by = cx - 6.0, cy + 4.8
+            px2, py2 = cx + 6.0, cy + 4.8
+            sub = (-0.25, 0.25)
+
+            def _in_tri(tx: float, ty: float) -> bool:
+                d1 = (tx - bx) * (ay - by) - (ax - bx) * (ty - by)
+                d2 = (tx - px2) * (by - py2) - (bx - px2) * (ty - py2)
+                d3 = (tx - ax) * (py2 - ay) - (px2 - ax) * (ty - ay)
+                has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
+                has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
+                return not (has_neg and has_pos)
+
+            y0 = max(0, int(ay) - 1)
+            y1 = min(h, int(by) + 2)
+            x0 = max(0, int(bx) - 1)
+            x1 = min(w, int(px2) + 2)
+            for py in range(y0, y1):
+                for px in range(x0, x1):
+                    hits = 0
+                    for sy in sub:
+                        for sx in sub:
+                            if _in_tri(px + sx, py + sy):
+                                hits += 1
+                    if hits > 0:
+                        _blend_icon_px(px, py, cr, cg, cb, hits / 4.0)
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        bits_ptr = ctypes.c_void_p()
+        mem_dc = gdi32.CreateCompatibleDC(None)
+        if not mem_dc:
+            return
+        hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+        if not hbmp or not bits_ptr.value:
+            gdi32.DeleteDC(mem_dc)
+            return
+        old_bmp = gdi32.SelectObject(mem_dc, hbmp)
+        ctypes.memmove(bits_ptr.value, bytes(buf), len(buf))
+
+        pt_dst = wintypes.POINT(x, y)
+        pt_src = wintypes.POINT(0, 0)
+        sz = wintypes.SIZE(w, h)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        user32.UpdateLayeredWindow(
+            self.hwnd,
+            None,
+            ctypes.byref(pt_dst),
+            ctypes.byref(sz),
+            mem_dc,
+            ctypes.byref(pt_src),
+            0,
+            ctypes.byref(blend),
+            ULW_ALPHA,
+        )
+        gdi32.SelectObject(mem_dc, old_bmp)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(mem_dc)
+
+    def _paint_symbol(self, hdc: int, w: int, h: int) -> None:
+        return
 
     def _ensure_window(self) -> None:
         self._ensure_class_registered()
         hinst = kernel32.GetModuleHandleW(None)
-        ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
         hwnd = user32.CreateWindowExW(
             ex_style,
             self._CLASS_NAME,
@@ -822,9 +1029,7 @@ class TriStateSwitchWindow:
             return
         self.hwnd = hwnd
         self._instances[hwnd] = self
-        margins = MARGINS(-1, -1, -1, -1)
-        dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
-        # 小尺寸亚克力按钮强制 DWMWCP_DONOTROUND(1) + 无边框色，彻底消除 Win11 九宫格阴影重叠造成的十字形暗痕
+        # 禁用 DWM 系统圆角与边框，完全由 UpdateLayeredWindow 32 位 ARGB 绘制圆角胶囊，零九宫格阴影暗痕
         apply_dwm_rounded_corners(hwnd, False)
         apply_dwm_border_color(hwnd, DWMWA_COLOR_NONE)
 
@@ -839,28 +1044,20 @@ class TriStateSwitchWindow:
     ) -> None:
         if not self.hwnd:
             return
-        mode_changed = self.pin_mode != pin_mode
         self.pin_mode = pin_mode
 
         r, g, b = parse_hex_rgb(acrylic_cfg.get("tint_hex", "F4F9FF"), (244, 249, 255))
-        base_a = 42 if pin_mode == 0 else (64 if pin_mode == 1 else 96)
+        base_a = 68 if pin_mode == 0 else (92 if pin_mode == 1 else 120)
         if hovered:
-            base_a = min(140, base_a + 32)
-        abgr = (base_a << 24) | (b << 16) | (g << 8) | r
-        if self._last_abgr != abgr and _SetWindowCompositionAttribute and is_windows_transparency_enabled():
-            mode = str(acrylic_cfg.get("backdrop_mode", "acrylic")).strip().lower()
-            state = ACCENT_ENABLE_BLURBEHIND if mode == "blur" else ACCENT_ENABLE_ACRYLICBLURBEHIND
-            pol = ACCENT_POLICY(AccentState=state, AccentFlags=0, GradientColor=abgr, AnimationId=0)
-            dat = WINDOWCOMPOSITIONATTRIBDATA(
-                Attribute=WCA_ACCENT_POLICY,
-                Data=ctypes.cast(ctypes.byref(pol), ctypes.c_void_p),
-                SizeOfData=ctypes.sizeof(pol),
-            )
-            if _SetWindowCompositionAttribute(self.hwnd, ctypes.byref(dat)):
-                self._last_abgr = abgr
+            base_a = min(168, base_a + 36)
 
         x, y, w, h = rect
+        render_key = (w, h, pin_mode, r, g, b, base_a)
         need_pos = force_zorder or (not self.visible) or (self._last_rect != rect) or (self._last_topmost != topmost)
+        if (self._last_render_key != render_key) or (self._last_rect != rect) or (not self.visible):
+            self._render_layered(x, y, w, h, r, g, b, base_a)
+            self._last_render_key = render_key
+
         if need_pos:
             if not self.visible or force_zorder:
                 user32.SetWindowPos(self.hwnd, ctypes.c_void_p(-1), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
@@ -872,8 +1069,6 @@ class TriStateSwitchWindow:
             self._last_rect = rect
             self._last_topmost = topmost
             self.visible = True
-        if mode_changed:
-            user32.InvalidateRect(self.hwnd, None, True)
 
     def raise_above_desktop(self, topmost: bool = False) -> None:
         if not self.hwnd or not self.visible:

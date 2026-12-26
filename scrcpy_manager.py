@@ -25,6 +25,8 @@ from scrcpy_common import (
     SingleInstanceMutex,
     find_pythonw,
     get_window_rect_config,
+    heal_stuck_adb_server,
+    is_adb_server_healthy,
     is_tcp_reachable,
     list_adb_devices,
     load_config,
@@ -397,14 +399,17 @@ def usb_device_loop(
                         logger.warning("adb reconnect offline 异常: %s", exc)
             else:
                 last_warn_state = None
-                # 仅在确实没有其他活跃无线投屏受影响时执行 reconnect offline，严禁调用无参 adb reconnect 误断无线一加 13T
+                # 仅在确实没有其他活跃无线投屏受影响时执行自愈，严禁调用无参 adb reconnect 误断无线一加 13T
                 if known_serials and miss_count >= 4 and (now - last_adb_heal_ts) > 45.0:
                     last_adb_heal_ts = now
-                    try:
-                        run_adb(["reconnect", "offline"], timeout=5.0)
-                        logger.info("有线设备 [%s] 持续未上线，已执行 adb reconnect offline 重新探测", device_key)
-                    except Exception:
-                        pass
+                    if not is_adb_server_healthy():
+                        heal_stuck_adb_server(logger)
+                    else:
+                        try:
+                            run_adb(["reconnect", "offline"], timeout=5.0)
+                            logger.info("有线设备 [%s] 持续未上线，已执行 adb reconnect offline 重新探测", device_key)
+                        except Exception:
+                            pass
             stop_event.wait(poll_interval)
             continue
 

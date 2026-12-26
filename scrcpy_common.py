@@ -226,6 +226,54 @@ def run_adb(args: List[str], timeout: float = 5.0) -> subprocess.CompletedProces
     )
 
 
+_ADB_DAEMON_ERROR_KEYWORDS = (
+    "protocol fault",
+    "connection reset",
+    "cannot connect to daemon",
+    "failed to check server version",
+)
+
+
+def is_adb_server_healthy(timeout: float = 4.0) -> bool:
+    """检测本地 ADB daemon 是否处于协议层僵死状态。"""
+    try:
+        res = run_adb(["devices"], timeout=timeout)
+    except Exception:
+        return False
+    if res.returncode == 0:
+        return True
+    err_text = f"{res.stdout}\n{res.stderr}".lower()
+    return not any(kw in err_text for kw in _ADB_DAEMON_ERROR_KEYWORDS)
+
+
+def heal_stuck_adb_server(logger: Optional[logging.Logger] = None) -> bool:
+    """
+    仅当当前没有任何活跃投屏会话时，重启协议层卡死的 ADB daemon，
+    避免影响另一台正在运行的设备（如家里电脑的无线一加 13T）。
+    """
+    if read_runtime_state():
+        if logger:
+            logger.info("当前存在活跃投屏会话，跳过 ADB daemon 重启")
+        return False
+    if logger:
+        logger.warning("检测到 ADB daemon 协议异常/僵死且无活跃投屏，自动执行 kill-server + start-server 自愈")
+    try:
+        run_adb(["kill-server"], timeout=5.0)
+    except Exception:
+        pass
+    time.sleep(1.0)
+    try:
+        res = run_adb(["start-server"], timeout=10.0)
+        ok = res.returncode == 0
+        if logger:
+            logger.info("ADB daemon 自愈重启完成: ok=%s", ok)
+        return ok
+    except Exception as exc:
+        if logger:
+            logger.warning("ADB daemon 自愈重启异常: %s", exc)
+        return False
+
+
 def list_adb_devices(timeout: float = 4.0) -> List[Dict[str, Any]]:
     """解析 adb devices -l 输出。"""
     try:
