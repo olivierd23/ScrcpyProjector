@@ -1,0 +1,122 @@
+{
+  "settings": {
+    "sleep_alpha": 2,
+    "hover_alpha": 2,
+    "hover_idle_alpha": 1,
+    "awake_alpha": 255,
+    "fade_duration_ms": 520,
+    "hover_fade_duration_ms": 520,
+    "expand_duration_ms": 520,
+    "collapse_delay_ms": 5000,
+    "pill_height_px": 24,
+    "switch_width_px": 44,
+    "switch_height_px": 26,
+    "input_bar_enabled": false,
+    "input_bar_width_px": 360,
+    "input_bar_height_px": 42,
+    "input_bar_font_px": 20,
+    "input_bar_offset_y_px": 42,
+    "clipboard_restore_delay_ms": 400,
+    "click_wake_grace_sec": 4.0,
+    "power_poll_interval_sec": 1.2,
+    "window_save_interval_sec": 2.0,
+    "usb_poll_interval_sec": 2.5,
+    "wifi_poll_interval_sec": 4.0,
+    "offline_grace_checks": 3,
+    "border_toggle_hotkey": "ctrl+alt+b",
+    "wheel_scale_step": 0.06,
+    "min_window_edge_px": 180,
+    "acrylic": {
+      "enabled": true,
+      "backdrop_mode": "acrylic",
+      "rounded_corners": true,
+      "tint_hex": "F4F9FF",
+      "sleep_tint_alpha": 26,
+      "hover_tint_alpha": 72,
+      "border_glow_enabled": false,
+      "border_color_sleep_hex": "DCEBFF",
+      "border_color_hover_hex": "FFFFFF"
+    }
+  },
+  "devices": {
+    "realme_q3_pro": {
+      "title": "realme Q3 Pro",
+      "orientation": "landscape",
+      "aspect_min": 1.5,
+      "aspect_max": 2.7,
+      "turn_screen_off": false,
+      "sleep_visual_enabled": false,
+      "visual_mode": "capsule_dock",
+      "idle_alpha": 1,
+      "send_wakeup_on_click": false,
+      "keyboard_mode": "uhid",
+      "usb_serials": [
+        "7XQWWO8LVCMBOJDA"
+      ],
+      "usb_model_keywords": [
+        "RMX2205",
+        "realme"
+      ],
+      "extra_args": [
+        "-m",
+        "998"
+      ],
+      "default_rect": {
+        "x": 1615,
+        "y": 894,
+        "w": 907,
+        "h": 411
+      }
+    },
+    "oneplus_13t": {
+      "title": "OnePlus 13T",
+      "orientation": "portrait",
+      "aspect_min": 0.36,
+      "aspect_max": 0.65,
+      "turn_screen_off": true,
+      "auto_re_off_after_wake": true,
+      "sleep_visual_enabled": true,
+      "visual_mode": "capsule_dock",
+      "idle_alpha": 2,
+      "send_wakeup_on_click": true,
+      "keyboard_mode": "uhid",
+      "wifi_host": "192.168.3.239",
+      "wifi_port": 5555,
+      "usb_serials": [
+        "3B164B0169L00000"
+      ],
+      "usb_model_keywords": [
+        "PKX110",
+        "OP60F5L1",
+        "OnePlus",
+        "13T"
+      ],
+      "extra_args": [
+        "-m",
+        "1280"
+      ],
+      "default_rect": {
+        "x": 26,
+        "y": 23,
+        "w": 607,
+        "h": 1321
+      }
+    }
+  },
+  "window_layouts": {
+    "ZZ-DESKTOP-HOME": {
+      "realme_q3_pro": {
+        "x": 661,
+        "y": 934,
+        "w": 907,
+        "h": 411
+      },
+      "oneplus_13t": {
+        "x": 26,
+        "y": 23,
+        "w": 607,
+        "h": 1321
+      }
+    }
+  }
+}

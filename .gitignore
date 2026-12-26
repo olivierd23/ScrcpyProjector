@@ -1,0 +1,16 @@
+# 本地备份与缓存
+_backup_old/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+
+# scrcpy v5.1 官方二进制与依赖（请从 Genymobile/scrcpy Releases 下载后放入同目录）
+*.exe
+*.dll
+scrcpy-server
+disconnected.png
+scrcpy.png
+LICENSE.txt
+open_a_terminal_here.bat
+scrcpy-noconsole.vbs
