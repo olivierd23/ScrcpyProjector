@@ -25,6 +25,7 @@ scrcpy v5.1 桌面守护与视觉增强模块（capsule_dock 架构，单实例�
 
 import ctypes
 from ctypes import wintypes
+import math
 import sys
 import threading
 import time
@@ -41,12 +42,16 @@ from scrcpy_common import (
     load_config,
     query_device_awake,
     query_device_ime_shown,
+    query_device_locked,
+    query_device_physical_size,
+    query_device_secure_screen,
     query_physical_display_power_mode,
     read_runtime_state,
     send_device_wakeup,
     setup_logger,
     update_window_rect_config,
 )
+from scrcpy_uhid import UhidSidecarManager
 from scrcpy_overlay import (
     AcrylicBackdropManager,
     AcrylicInputBarManager,
@@ -62,14 +67,24 @@ logger = setup_logger("guard")
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+winmm = ctypes.windll.winmm
 
 # Win32 常量
 EVENT_SYSTEM_FOREGROUND = 0x0003
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 
+WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+LLKHF_EXTENDED = 0x01
+LLKHF_INJECTED = 0x10
+WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
 WM_MBUTTONDOWN = 0x0207
 WM_MOUSEWHEEL = 0x020A
 
@@ -107,6 +122,16 @@ class KEYBDINPUT(ctypes.Structure):
         ("wVk", wintypes.WORD),
         ("wScan", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
@@ -428,6 +453,19 @@ def ease_out_cubic(t: float) -> float:
     return 1.0 - inv * inv * inv
 
 
+_SPRING_END = 1.0 - math.exp(-6.0) * math.cos(1.65 * math.pi)
+
+
+def ease_out_spring(t: float) -> float:
+    """物理欠阻尼弹簧曲线：展开时在顶部轻微过冲 (~2.5%) 后柔和回弹停稳。"""
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    val = 1.0 - math.exp(-6.0 * t) * math.cos(1.65 * math.pi * t)
+    return val / _SPRING_END
+
+
 def ease_in_out(current: float, target: float, dt: float, duration_sec: float) -> float:
     if duration_sec <= 0.01:
         return target
@@ -470,6 +508,13 @@ class ScrcpyDesktopGuard:
         self.stop_event = threading.Event()
         self.state_lock = threading.Lock()
         self.awake_state: Dict[str, Optional[bool]] = {}
+        self.keyguard_state: Dict[str, Optional[bool]] = {}
+        self.secure_state: Dict[str, Optional[bool]] = {}
+        self.lockscreen_swiped: Dict[str, bool] = {}
+        self.lock_swipe_progress: Dict[str, float] = {}
+        self._lock_drag_anchor: Optional[Tuple[str, int, int, float]] = None
+        self.true_aspect_ratios: Dict[str, float] = {}
+        self._pending_aspect_snap: Set[str] = set()
         self.wake_grace_until: Dict[str, float] = {}
         self.last_wakeup_send: Dict[str, float] = {}
 
@@ -508,6 +553,12 @@ class ScrcpyDesktopGuard:
         self.editor_dirty_rect: Dict[str, Tuple[int, int, int, int]] = {}
         self.stripped_minbox: Set[int] = set()
         self.last_screen_off_check: Dict[str, float] = {}
+        self.uhid_mgr = UhidSidecarManager(logger)
+        self._uhid_unfocus_since: Dict[str, Optional[float]] = {}
+        self._kbd_hook_handle = None
+        self._kbd_hook_cb = HOOKPROC(self._low_level_kbd_proc)
+        self._high_fps_active: bool = False
+        self._tick_timer_id: Optional[int] = None
 
         # 拖动 / 滚轮 / 点击队列
         self.drag_device_key: Optional[str] = None
@@ -758,9 +809,65 @@ class ScrcpyDesktopGuard:
                 return dev_key, "video"
         return None, None
 
-    def _is_device_sleeping(self, dev_key: str) -> bool:
+    def _get_device_aspect_ratio(self, dev_key: str) -> float:
+        """优先返回通过 adb wm size 获取的设备真实宽高比，禁止被变形尺寸覆盖。"""
+        with self.state_lock:
+            true_r = self.true_aspect_ratios.get(dev_key)
+        if true_r and true_r > 0.05:
+            return true_r
+        r = self.aspect_ratios.get(dev_key)
+        if r and r > 0.05:
+            return r
+        rect = self._get_target_rect(dev_key)
+        return rect[2] / max(1, rect[3])
+
+    def _snap_rect_to_aspect(self, dev_key: str, x: int, y: int, w: int, h: int) -> Tuple[int, int, int, int]:
+        """按设备真实宽高比修正窗口整数尺寸（锁定底边，消除 1~4px 比例误差引起的黑边）。"""
+        ratio = self._get_device_aspect_ratio(dev_key)
+        if ratio <= 0.05:
+            return (x, y, w, h)
+        # 比较固定高算宽 vs 固定宽算高，选择误差更小的组合
+        w_by_h = max(180, int(round(h * ratio)))
+        h_by_w = max(180, int(round(w / ratio)))
+        err1 = abs((w_by_h / max(1, h)) - ratio)
+        err2 = abs((w / max(1, h_by_w)) - ratio)
+        if err1 <= err2:
+            nw, nh = w_by_h, h
+        else:
+            nw, nh = w, h_by_w
+        if nw == w and nh == h:
+            return (x, y, w, h)
+        bottom = y + h
+        center_x = x + w / 2.0
+        nx = int(round(center_x - nw / 2.0))
+        ny = bottom - nh
+        return (nx, ny, nw, nh)
+
+    def _is_instant_acrylic_shield(self, dev_key: str) -> bool:
+        """
+        判断是否需要 0ms 瞬切清透亚克力屏（跳过 520ms 慢淡出，彻底消灭密码盘/黑屏闪烁）：
+        1. 锁屏壁纸界面检测到用户鼠标上滑或按键呼出密码盘（lockscreen_swiped=True 且尚未解锁）；
+        2. 检测到任意可见 FLAG_SECURE 窗口。
+        """
         if not self.device_wakeup_on_click.get(dev_key, False):
             return False
+        with self.state_lock:
+            is_secure = self.secure_state.get(dev_key) is True
+            is_kg = self.keyguard_state.get(dev_key) is True
+            swiped = self.lockscreen_swiped.get(dev_key, False)
+        return is_secure or (is_kg and swiped)
+
+    def _is_device_sleeping(self, dev_key: str) -> bool:
+        """
+        判断是否应保持 scrcpy alpha=1 + 顶层 click_through 清透亚克力覆盖：
+        - 休眠 (Asleep) -> 覆盖透明亚克力
+        - 锁屏壁纸尚未上滑 -> 返回 False，正常显示锁屏画面供直观上滑
+        - 锁屏上滑呼出密码盘 / 可见 FLAG_SECURE 窗口 -> 0ms 瞬切覆盖透明亚克力
+        """
+        if not self.device_wakeup_on_click.get(dev_key, False):
+            return False
+        if self._is_instant_acrylic_shield(dev_key):
+            return True
         with self.state_lock:
             grace_until = self.wake_grace_until.get(dev_key, 0.0)
             is_awake = self.awake_state.get(dev_key, True)
@@ -833,6 +940,99 @@ class ScrcpyDesktopGuard:
             time.sleep(0.55)
         pm_final = query_physical_display_power_mode(serial, timeout=2.5)
         logger.info("补关物理主屏复核 [%s]: powerMode=%s", dev_key, pm_final)
+
+    def _low_level_kbd_proc(self, ncode: int, wparam: int, lparam: int):
+        """
+        WH_KEYBOARD_LL 低级键盘钩子：
+        仅在目标 scrcpy 窗口处于展开态且为前台焦点、且 UHID 侧车已挂载时，
+        将按键转为 UHID_INPUT 发送；始终放行注入按键与系统/全局热键。
+        """
+        if ncode >= 0 and wparam in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
+            try:
+                kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                flags = int(kb.flags)
+                # 放行 SendInput 注入的按键（如 LAlt+O 仅熄屏指令）
+                if not (flags & LLKHF_INJECTED):
+                    fg_hwnd = user32.GetForegroundWindow()
+                    target_dev: Optional[str] = None
+                    if fg_hwnd:
+                        for dk, hwnd in self.cached_windows.items():
+                            if hwnd == fg_hwnd and self.phase.get(dk) == "expanded" and not self.editors.get(dk):
+                                if self.uhid_mgr.is_mounted(dk):
+                                    target_dev = dk
+                                break
+                    if target_dev is not None:
+                        vk = int(kb.vkCode)
+                        scan = int(kb.scanCode)
+                        is_ext = bool(flags & LLKHF_EXTENDED)
+                        is_up = wparam in (WM_KEYUP, WM_SYSKEYUP)
+
+                        # 始终放行 Win 键（系统快捷键）
+                        if vk in (0x5B, 0x5C):
+                            return user32.CallNextHookEx(self._kbd_hook_handle, ncode, wparam, lparam)
+
+                        ctrl_down = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                        alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+
+                        # 放行系统窗口切换、边框编辑热键与 scrcpy 原生 Alt+O 熄屏
+                        if alt_down and vk in (0x09, 0x73, 0x1B, 0x4F):  # Alt+Tab / Alt+F4 / Alt+Esc / Alt+O
+                            return user32.CallNextHookEx(self._kbd_hook_handle, ncode, wparam, lparam)
+                        if ctrl_down and alt_down and vk in (0x42, 0x2E):  # Ctrl+Alt+B / Ctrl+Alt+Del
+                            return user32.CallNextHookEx(self._kbd_hook_handle, ncode, wparam, lparam)
+
+                        # 锁屏壁纸界面按下任意普通键/空格/回车呼出密码盘时，0ms 预判瞬切透明亚克力防闪现
+                        if not is_up:
+                            with self.state_lock:
+                                if self.keyguard_state.get(target_dev) is True and not self.lockscreen_swiped.get(target_dev, False):
+                                    self.lockscreen_swiped[target_dev] = True
+                                    logger.info("检测到锁屏按键呼出密码盘 [%s]，0ms 瞬切清透亚克力遮罩", target_dev)
+
+                        # 键盘活跃输入时重置 5 秒自动收起倒计时，防止鼠标移出窗口时打断打字/输密码
+                        self.leave_since[target_dev] = None
+
+                        # 修饰键（Ctrl/Shift/Alt）同步给 UHID 同时放行给 Windows，保证全局热键与组合拖动正常
+                        if vk in (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+                            self.uhid_mgr.send_key(target_dev, vk, scan, is_ext, is_up)
+                            return user32.CallNextHookEx(self._kbd_hook_handle, ncode, wparam, lparam)
+
+                        # 普通按键拦截并转为 UHID_INPUT 发送
+                        if self.uhid_mgr.send_key(target_dev, vk, scan, is_ext, is_up):
+                            return 1
+            except Exception:
+                pass
+        return user32.CallNextHookEx(self._kbd_hook_handle, ncode, wparam, lparam)
+
+    def _sync_uhid_hotplug(self, windows: Dict[str, int], now: float) -> None:
+        """
+        根据胶囊状态机与前台焦点动态热插拔 UHID 虚拟键盘：
+        - expanded + 前台获焦 -> 挂载 UHID
+        - collapsed / collapsing -> 立即热拔出 UHID
+        - expanded + 失焦满 0.7s -> 防抖后热拔出 UHID
+        """
+        fg_hwnd = user32.GetForegroundWindow()
+        rt_state = read_runtime_state() if (now - self._runtime_cache_ts > 0.8) else self._runtime_cache
+        if rt_state is not self._runtime_cache:
+            self._runtime_cache = rt_state
+            self._runtime_cache_ts = now
+
+        for dev_key, hwnd in windows.items():
+            ph = self.phase.get(dev_key, "collapsed")
+            in_editor = bool(self.editors.get(dev_key))
+            if ph == "expanded" and (not in_editor) and fg_hwnd == hwnd:
+                self._uhid_unfocus_since[dev_key] = None
+                serial = rt_state.get(dev_key, {}).get("serial")
+                if serial:
+                    self.uhid_mgr.ensure_mounted_async(dev_key, serial)
+            elif ph in ("collapsed", "collapsing") or in_editor:
+                self._uhid_unfocus_since[dev_key] = None
+                self.uhid_mgr.ensure_unmounted_async(dev_key)
+            else:
+                # 展开但失焦：防抖 0.7s 后热拔出
+                since = self._uhid_unfocus_since.get(dev_key)
+                if since is None:
+                    self._uhid_unfocus_since[dev_key] = now
+                elif (now - since) >= 0.7:
+                    self.uhid_mgr.ensure_unmounted_async(dev_key)
 
     def _send_wakeup_async(self, dev_key: str) -> None:
         serial = read_runtime_state().get(dev_key, {}).get("serial")
@@ -987,11 +1187,33 @@ class ScrcpyDesktopGuard:
 
     def _on_mouse_ll(self, n_code: int, wparam: int, lparam: int) -> int:
         if n_code >= 0:
-            if wparam == WM_LBUTTONDOWN:
+            if wparam == WM_MOUSEMOVE:
+                anchor = self._lock_drag_anchor
+                if anchor is not None:
+                    info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    dk, _, ay, _ = anchor
+                    # 从开始上滑超过 16px 起触发 0.5s 平滑渐变到全透明，保留上滑动画
+                    if ay - int(info.pt.y) >= 16:
+                        self._lock_drag_anchor = None
+                        with self.state_lock:
+                            if not self.lockscreen_swiped.get(dk, False):
+                                self.lockscreen_swiped[dk] = True
+                                logger.info("检测到锁屏开始上滑 [%s]，启动 0.5s 平滑渐隐至清透亚克力", dk)
+            elif wparam == WM_LBUTTONUP:
+                self._lock_drag_anchor = None
+            elif wparam == WM_LBUTTONDOWN:
                 info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 px, py = int(info.pt.x), int(info.pt.y)
                 dev_key, part = self._hit_managed_part(px, py)
                 if dev_key and part:
+                    if part == "video" and self.phase.get(dev_key) == "expanded":
+                        with self.state_lock:
+                            if self.keyguard_state.get(dev_key) is True and not self.lockscreen_swiped.get(dev_key, False):
+                                _, _, _, rh = self._get_target_rect(dev_key)
+                                # 上滑约 3/4 行程（窗口高度约 16%，约 210px）时完全变透明
+                                full_px = max(120.0, min(220.0, rh * 0.16))
+                                self._lock_drag_anchor = (dev_key, px, py, full_px)
+                                self.lock_swipe_progress[dev_key] = 0.0
                     with self.input_lock:
                         self.pending_clicks.append((px, py))
                     # 吞掉开关与收起胶囊条的左键，避免误传给桌面或底图
@@ -1164,6 +1386,10 @@ class ScrcpyDesktopGuard:
         self.anim_start_p[dev_key] = self.expand_p.get(dev_key, 1.0)
         self.anim_target_p[dev_key] = 0.0
         self.anim_frames[dev_key] = 0
+        self._lock_drag_anchor = None
+        with self.state_lock:
+            self.lockscreen_swiped[dev_key] = False
+            self.lock_swipe_progress[dev_key] = 0.0
         logger.info("收起设备 [%s] 至底边胶囊条", dev_key)
 
     def _cycle_pin_mode(self, dev_key: str) -> None:
@@ -1240,7 +1466,7 @@ class ScrcpyDesktopGuard:
         if not dev_key or delta == 0:
             return
         x, y, w, h = self._get_target_rect(dev_key)
-        ratio = self.aspect_ratios.get(dev_key) or (w / max(1, h))
+        ratio = self._get_device_aspect_ratio(dev_key)
         step = float(self._settings().get("wheel_scale_step", 0.06))
         min_edge = int(self._settings().get("min_window_edge_px", 180))
         max_w = max(400, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) - 80)
@@ -1324,7 +1550,6 @@ class ScrcpyDesktopGuard:
         if not is_valid_device_rect(self.cfg, dev_key, x, y, w, h):
             return
         self.target_rects[dev_key] = (x, y, w, h)
-        self.aspect_ratios[dev_key] = w / max(1, h)
         self.editor_dirty_rect[dev_key] = (x, y, w, h)
         hwnd = self.cached_windows.get(dev_key)
         if hwnd:
@@ -1340,14 +1565,14 @@ class ScrcpyDesktopGuard:
         editor.destroy()
         self.editor_dirty_rect.pop(dev_key, None)
         if final_rect and is_valid_device_rect(self.cfg, dev_key, *final_rect):
+            final_rect = self._snap_rect_to_aspect(dev_key, *final_rect)
             self.target_rects[dev_key] = final_rect
-            self.aspect_ratios[dev_key] = final_rect[2] / max(1, final_rect[3])
             hwnd = self.cached_windows.get(dev_key)
             if hwnd:
                 user32.SetWindowPos(hwnd, None, *final_rect, SWP_NOZORDER | SWP_NOACTIVATE)
                 self._apply_frame(hwnd, force=True)
             update_window_rect_config(dev_key, *final_rect)
-            logger.info("退出边框编辑 [%s]，已保存坐标 (%s): %s", dev_key, COMPUTER_NAME, final_rect)
+            logger.info("退出边框编辑 [%s]，已保存等比坐标 (%s): %s", dev_key, COMPUTER_NAME, final_rect)
 
     def _toggle_border_mode(self) -> None:
         if self.editors:
@@ -1373,6 +1598,7 @@ class ScrcpyDesktopGuard:
             client_rect=rect,
             on_rect_changed=self._on_editor_rect_changed,
             on_closed=self._close_editor,
+            aspect_ratio=self._get_device_aspect_ratio(target_key),
         )
         if ed.hwnd:
             self.editors[target_key] = ed
@@ -1514,7 +1740,10 @@ class ScrcpyDesktopGuard:
 
         if ph == "expanded":
             rect = self._get_target_rect(dev_key)
-            sleeping = self._is_device_sleeping(dev_key)
+            instant_shield = self._is_instant_acrylic_shield(dev_key)
+            sleeping = instant_shield or self._is_device_sleeping(dev_key)
+            with self.state_lock:
+                swipe_p = self.lock_swipe_progress.get(dev_key, 0.0)
             if sleeping:
                 target_va = 1.0
                 target_hover = 1.0 if is_hovered else 0.0
@@ -1523,7 +1752,11 @@ class ScrcpyDesktopGuard:
                 target_hover = 0.0
 
             cur_va = self.video_alpha_f.get(dev_key, 1.0)
-            nxt_va = ease_in_out(cur_va, target_va, dt, fade_sec)
+            if instant_shield:
+                # 锁屏开始上滑或进入 FLAG_SECURE：0.8s 平滑渐变到全透明
+                nxt_va = ease_in_out(cur_va, 1.0, dt, 0.80)
+            else:
+                nxt_va = ease_in_out(cur_va, target_va, dt, fade_sec)
             self.video_alpha_f[dev_key] = nxt_va
             int_va = int(round(nxt_va))
 
@@ -1646,39 +1879,120 @@ class ScrcpyDesktopGuard:
 
     def _power_poll_worker(self) -> None:
         while not self.stop_event.is_set():
-            interval = float(self._settings().get("power_poll_interval_sec", 1.2))
+            base_interval = float(self._settings().get("power_poll_interval_sec", 1.2))
             runtime = read_runtime_state()
+            fast_poll = False
             for dev_key, info in runtime.items():
-                if not self.device_wakeup_on_click.get(dev_key, False):
-                    continue
                 serial = info.get("serial")
                 if not serial:
                     continue
-                awake = query_device_awake(serial, timeout=3.0)
-                if awake is not None:
-                    with self.state_lock:
-                        prev = self.awake_state.get(dev_key)
-                        self.awake_state[dev_key] = awake
-                    if prev != awake:
+
+                # 首次发现设备时拉取真实物理分辨率，锁定精确宽高比
+                with self.state_lock:
+                    has_true_ratio = dev_key in self.true_aspect_ratios
+                if not has_true_ratio:
+                    sz = query_device_physical_size(serial, timeout=3.0)
+                    if sz:
+                        pw, ph_px = sz
+                        dev_cfg = self.cfg.get("devices", {}).get(dev_key, {})
+                        orient = str(dev_cfg.get("orientation", "portrait")).strip().lower()
+                        if orient == "landscape":
+                            true_r = max(pw, ph_px) / max(1, min(pw, ph_px))
+                        else:
+                            true_r = min(pw, ph_px) / max(1, max(pw, ph_px))
+                        with self.state_lock:
+                            self.true_aspect_ratios[dev_key] = true_r
+                            self._pending_aspect_snap.add(dev_key)
                         logger.info(
-                            "设备 [%s](%s) 唤醒状态变化 -> %s",
+                            "获取设备 [%s](%s) 真实分辨率 %dx%d -> 锁定比例 %.6f (%s)",
                             dev_key,
                             serial,
-                            "Awake" if awake else "Asleep/Dozing",
+                            pw,
+                            ph_px,
+                            true_r,
+                            orient,
                         )
-            self.stop_event.wait(max(0.5, interval))
+
+                if not self.device_wakeup_on_click.get(dev_key, False):
+                    continue
+
+                awake = query_device_awake(serial, timeout=2.5)
+                kg_locked = query_device_locked(serial, timeout=2.5)
+                secure = query_device_secure_screen(serial, timeout=2.5)
+                with self.state_lock:
+                    prev_awake = self.awake_state.get(dev_key)
+                    prev_kg = self.keyguard_state.get(dev_key)
+                    prev_secure = self.secure_state.get(dev_key)
+                    if awake is not None:
+                        self.awake_state[dev_key] = awake
+                        if awake is False:
+                            # 手机重新熄屏休眠后重置上滑标记，下次唤醒仍先显示锁屏壁纸
+                            self.lockscreen_swiped[dev_key] = False
+                            self.lock_swipe_progress[dev_key] = 0.0
+                    if kg_locked is not None:
+                        self.keyguard_state[dev_key] = kg_locked
+                        if kg_locked is False:
+                            # 解锁成功后清除上滑遮罩标记，允许平滑淡入桌面
+                            self.lockscreen_swiped[dev_key] = False
+                            self.lock_swipe_progress[dev_key] = 0.0
+                    if secure is not None:
+                        self.secure_state[dev_key] = secure
+                    if self.phase.get(dev_key) in ("expanding", "expanded"):
+                        fast_poll = True
+
+                if awake is not None and prev_awake != awake:
+                    logger.info(
+                        "设备 [%s](%s) 唤醒状态变化 -> %s",
+                        dev_key,
+                        serial,
+                        "Awake" if awake else "Asleep/Dozing",
+                    )
+                if kg_locked is not None and prev_kg != kg_locked:
+                    logger.info(
+                        "设备 [%s](%s) 锁屏状态变化 -> %s",
+                        dev_key,
+                        serial,
+                        "Keyguard(锁屏壁纸)" if kg_locked else "Unlocked(已解锁)",
+                    )
+                if secure is not None and prev_secure != secure:
+                    logger.info(
+                        "设备 [%s](%s) 安全界面状态变化 -> %s",
+                        dev_key,
+                        serial,
+                        "FLAG_SECURE(亚克力遮罩)" if secure else "Normal",
+                    )
+            self.stop_event.wait(0.28 if fast_poll else max(0.5, base_interval))
+
+    def _set_high_fps(self, enabled: bool) -> None:
+        """仅在动画/渐变期间临时开启 1ms 系统时钟精度与 8ms 定时器（~100-120 FPS），结束后立刻释放。"""
+        if enabled == self._high_fps_active:
+            return
+        self._high_fps_active = enabled
+        try:
+            if enabled:
+                winmm.timeBeginPeriod(1)
+                if self._tick_timer_id is not None:
+                    user32.SetTimer(None, self._tick_timer_id, 8, None)
+            else:
+                if self._tick_timer_id is not None:
+                    user32.SetTimer(None, self._tick_timer_id, 16, None)
+                winmm.timeEndPeriod(1)
+        except Exception:
+            pass
 
     def _on_tick(self) -> None:
         now = time.monotonic()
-        dt = max(0.01, min(0.08, now - self.last_tick_ts))
+        dt = max(0.004, min(0.08, now - self.last_tick_ts))
         self.last_tick_ts = now
 
         if now - self.last_config_reload > 10.0:
             self._reload_config_cache()
             self.last_config_reload = now
 
-        # 动画期间暂停 EnumWindows 扫描，降低主线程开销
+        # 动画或透明度渐变期间启用高帧率时钟，平时回落 16ms 零额外功耗
         any_animating = any(p in ("expanding", "collapsing") for p in self.phase.values())
+        any_fading = any(2.0 < va < 253.0 for va in self.video_alpha_f.values())
+        self._set_high_fps(any_animating or any_fading)
         if (not any_animating) and (now - self._last_enum_ts > 0.35 or not self.cached_windows):
             windows = self.find_managed_windows()
             self.cached_windows = windows
@@ -1696,6 +2010,8 @@ class ScrcpyDesktopGuard:
             if old_k not in active_keys:
                 self.phase.pop(old_k, None)
                 self.video_visible.pop(old_k, None)
+                self._uhid_unfocus_since.pop(old_k, None)
+                self.uhid_mgr.close_device(old_k)
 
         if not windows:
             return
@@ -1706,7 +2022,23 @@ class ScrcpyDesktopGuard:
         self._process_screen_off_queue()
         self._handle_modifier_drag()
         for dev_key, hwnd in windows.items():
+            # 若后台线程刚拉到设备真实分辨率，自动修正已保存布局使其严格贴合真实比例（消除边缘黑边）
+            with self.state_lock:
+                need_snap = dev_key in self._pending_aspect_snap
+                if need_snap:
+                    self._pending_aspect_snap.discard(dev_key)
+            if need_snap and dev_key not in self.editors:
+                old_r = self._get_target_rect(dev_key)
+                new_r = self._snap_rect_to_aspect(dev_key, *old_r)
+                if new_r != old_r and is_valid_device_rect(self.cfg, dev_key, *new_r):
+                    self.target_rects[dev_key] = new_r
+                    if self.video_visible.get(dev_key, False):
+                        user32.SetWindowPos(hwnd, None, *new_r, SWP_NOZORDER | SWP_NOACTIVATE)
+                        self._apply_frame(hwnd, force=True)
+                    update_window_rect_config(dev_key, *new_r)
+                    logger.info("按真实比例自动修正布局 [%s](%s): %s -> %s", dev_key, COMPUTER_NAME, old_r, new_r)
             self._sync_device(dev_key, hwnd, dt)
+        self._sync_uhid_hotplug(windows, now)
         self._flush_saves()
 
     def _register_border_hotkey(self) -> None:
@@ -1743,8 +2075,15 @@ class ScrcpyDesktopGuard:
         else:
             logger.error("WH_MOUSE_LL 注册失败 (err=%d)", kernel32.GetLastError())
 
+        self._kbd_hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_cb, hinst, 0)
+        if self._kbd_hook_handle:
+            logger.info("WH_KEYBOARD_LL 低级键盘钩子注册成功（动态 UHID 热插拔转发）")
+        else:
+            logger.error("WH_KEYBOARD_LL 注册失败 (err=%d)", kernel32.GetLastError())
+
         self._register_border_hotkey()
         tick_timer = user32.SetTimer(None, TIMER_TICK, 16, None)
+        self._tick_timer_id = tick_timer
         threading.Thread(target=self._power_poll_worker, daemon=True).start()
 
         msg = wintypes.MSG()
@@ -1769,6 +2108,10 @@ class ScrcpyDesktopGuard:
                     logger.exception("桌面守护消息循环单帧异常")
         finally:
             self.stop_event.set()
+            self._set_high_fps(False)
+            if self._kbd_hook_handle:
+                user32.UnhookWindowsHookEx(self._kbd_hook_handle)
+            self.uhid_mgr.close_all()
             if tick_timer:
                 user32.KillTimer(None, tick_timer)
             for t in self.raise_timers:

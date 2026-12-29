@@ -1486,12 +1486,18 @@ class BorderEditorWindow:
         client_rect: Tuple[int, int, int, int],
         on_rect_changed: Callable[[str, int, int, int, int], None],
         on_closed: Callable[[str], None],
+        aspect_ratio: Optional[float] = None,
     ):
         self.dev_key = dev_key
         self.on_rect_changed = on_rect_changed
         self.on_closed = on_closed
+        self.aspect_ratio: Optional[float] = (
+            float(aspect_ratio) if (aspect_ratio and aspect_ratio > 0.05) else None
+        )
         self.hwnd: Optional[int] = None
         self._closing = False
+        self._nc_w: int = 0
+        self._nc_h: int = 0
         self._key_brush = gdi32.CreateSolidBrush(COLORKEY_MAGENTA)
         self._create(title, hotkey_label, client_rect)
 
@@ -1513,7 +1519,14 @@ class BorderEditorWindow:
                     user32.FillRect(hdc, ctypes.byref(rc), inst._key_brush)
                 user32.EndPaint(hwnd, ctypes.byref(ps))
                 return 0
-            if msg in (WM_WINDOWPOSCHANGED, WM_MOVING, WM_SIZING):
+            if msg == WM_SIZING:
+                if inst and not inst._closing and inst.aspect_ratio:
+                    inst._enforce_sizing_aspect(int(wparam), lparam)
+                res = user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+                if inst and not inst._closing:
+                    inst._notify_client_rect()
+                return res
+            if msg in (WM_WINDOWPOSCHANGED, WM_MOVING):
                 res = user32.DefWindowProcW(hwnd, msg, wparam, lparam)
                 if inst and not inst._closing:
                     inst._notify_client_rect()
@@ -1549,6 +1562,8 @@ class BorderEditorWindow:
         style = WS_OVERLAPPEDWINDOW | WS_VISIBLE
         ex_style = WS_EX_LAYERED
         user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, ex_style)
+        self._nc_w = (rc.right - rc.left) - cw
+        self._nc_h = (rc.bottom - rc.top) - ch
 
         hinst = kernel32.GetModuleHandleW(None)
         caption = f"[微调模式 - 按 {hotkey_label} 保存] {title}"
@@ -1571,6 +1586,40 @@ class BorderEditorWindow:
         self.hwnd = hwnd
         self._instances[hwnd] = self
         user32.SetLayeredWindowAttributes(hwnd, COLORKEY_MAGENTA, 0, LWA_COLORKEY)
+
+    def _enforce_sizing_aspect(self, edge: int, lparam: int) -> None:
+        """在 WM_SIZING 阶段强制锁定客户区宽高比，拖拽任意边或角均严格等比缩放。"""
+        ratio = self.aspect_ratio
+        if not ratio or ratio <= 0.05:
+            return
+        rc = ctypes.cast(lparam, ctypes.POINTER(wintypes.RECT)).contents
+        cw = max(180, (rc.right - rc.left) - self._nc_w)
+        ch = max(180, (rc.bottom - rc.top) - self._nc_h)
+
+        # WMSZ_LEFT=1, RIGHT=2, TOP=3, TOPLEFT=4, TOPRIGHT=5, BOTTOM=6, BOTTOMLEFT=7, BOTTOMRIGHT=8
+        if edge in (3, 6):  # 上边/下边：以高定宽
+            new_ch = ch
+            new_cw = max(180, int(round(new_ch * ratio)))
+            if new_cw == 180:
+                new_ch = max(180, int(round(new_cw / ratio)))
+            rc.right = rc.left + new_cw + self._nc_w
+            if edge == 3:
+                rc.top = rc.bottom - (new_ch + self._nc_h)
+            else:
+                rc.bottom = rc.top + new_ch + self._nc_h
+        else:  # 左边/右边/四角：以宽定高
+            new_cw = cw
+            new_ch = max(180, int(round(new_cw / ratio)))
+            if new_ch == 180:
+                new_cw = max(180, int(round(new_ch * ratio)))
+            if edge in (1, 4, 7):
+                rc.left = rc.right - (new_cw + self._nc_w)
+            else:
+                rc.right = rc.left + new_cw + self._nc_w
+            if edge in (4, 5):
+                rc.top = rc.bottom - (new_ch + self._nc_h)
+            else:
+                rc.bottom = rc.top + new_ch + self._nc_h
         user32.ShowWindow(hwnd, SW_SHOW)
 
     def _notify_client_rect(self) -> None:

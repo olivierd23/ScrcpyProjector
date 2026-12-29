@@ -322,6 +322,98 @@ def is_tcp_reachable(host: str, port: int, timeout: float = 1.5) -> bool:
 _WAKEFULNESS_RE = re.compile(r"mWakefulness\s*=\s*(\w+)")
 _INTERACTIVE_RE = re.compile(r"\b(?:mInteractive|isInteractive)\s*=\s*(true|false)", re.IGNORECASE)
 _INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)", re.IGNORECASE)
+_WM_OVERRIDE_SIZE_RE = re.compile(r"Override\s+size:\s*(\d+)x(\d+)", re.IGNORECASE)
+_WM_PHYSICAL_SIZE_RE = re.compile(r"Physical\s+size:\s*(\d+)x(\d+)", re.IGNORECASE)
+
+
+def query_device_physical_size(serial: str, timeout: float = 3.0) -> Optional[tuple]:
+    """通过 adb shell wm size 获取设备真实分辨率 (w, h)，优先 Override size，其次 Physical size。"""
+    try:
+        res = run_adb(["-s", serial, "shell", "wm", "size"], timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+    for pat in (_WM_OVERRIDE_SIZE_RE, _WM_PHYSICAL_SIZE_RE):
+        m = pat.search(res.stdout)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if w > 0 and h > 0:
+                return (w, h)
+    return None
+
+
+def query_device_locked(serial: str, timeout: float = 2.5) -> Optional[bool]:
+    """
+    通过 dumpsys window policy 查询设备是否处于锁屏状态（KeyguardServiceDelegate showing && !occluded）。
+    返回: True(锁屏未解锁) / False(已解锁) / None(查询失败)
+    """
+    try:
+        res = run_adb(["-s", serial, "shell", "dumpsys", "window", "policy"], timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+
+    in_delegate = False
+    showing: Optional[bool] = None
+    occluded: Optional[bool] = None
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("KeyguardServiceDelegate"):
+            in_delegate = True
+            continue
+        if in_delegate:
+            if line.startswith("showing="):
+                showing = line.split("=", 1)[1].strip().lower() == "true"
+            elif line.startswith("occluded="):
+                occluded = line.split("=", 1)[1].strip().lower() == "true"
+            elif showing is not None and occluded is not None:
+                break
+    if showing is not None:
+        return bool(showing and not occluded)
+
+    m = re.search(r"\bmShowingLockscreen\s*=\s*(true|false)", res.stdout, re.IGNORECASE)
+    if m:
+        return m.group(1).strip().lower() == "true"
+    return None
+
+
+def query_device_secure_screen(serial: str, timeout: float = 2.5) -> Optional[bool]:
+    """
+    通过 dumpsys window windows 检测当前是否存在可见的 FLAG_SECURE 窗口
+    （如锁屏密码输入界面 Bouncer、密码管理器、银行 App 等会导致 scrcpy 黑屏的界面）。
+    锁屏壁纸界面不带 SECURE，因此可正常显示锁屏壁纸供用户上滑。
+    返回: True(存在可见 SECURE 窗口) / False(无) / None(查询失败)
+    """
+    try:
+        res = run_adb(["-s", serial, "shell", "dumpsys", "window", "windows"], timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+
+    in_win = False
+    has_secure = False
+    is_visible = False
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("Window #"):
+            if in_win and has_secure and is_visible:
+                return True
+            in_win = True
+            has_secure = False
+            is_visible = False
+            continue
+        if not in_win:
+            continue
+        if line.startswith("fl=") and re.search(r"\bSECURE\b", line):
+            has_secure = True
+        elif line == "isVisible=true":
+            is_visible = True
+    if in_win and has_secure and is_visible:
+        return True
+    return False
 
 
 def query_device_ime_shown(serial: str, timeout: float = 2.5) -> Optional[bool]:

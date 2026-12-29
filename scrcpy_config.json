@@ -4,9 +4,9 @@
     "hover_alpha": 2,
     "hover_idle_alpha": 1,
     "awake_alpha": 255,
-    "fade_duration_ms": 520,
+    "fade_duration_ms": 820,
     "hover_fade_duration_ms": 520,
-    "expand_duration_ms": 520,
+    "expand_duration_ms": 780,
     "collapse_delay_ms": 5000,
     "pill_height_px": 24,
     "switch_width_px": 44,
@@ -49,7 +49,7 @@
       "visual_mode": "capsule_dock",
       "idle_alpha": 1,
       "send_wakeup_on_click": false,
-      "keyboard_mode": "uhid",
+      "keyboard_mode": "sdk",
       "usb_serials": [
         "7XQWWO8LVCMBOJDA"
       ],
@@ -79,7 +79,7 @@
       "visual_mode": "capsule_dock",
       "idle_alpha": 2,
       "send_wakeup_on_click": true,
-      "keyboard_mode": "uhid",
+      "keyboard_mode": "sdk",
       "wifi_host": "192.168.3.239",
       "wifi_port": 5555,
       "usb_serials": [
@@ -116,6 +116,14 @@
         "y": 23,
         "w": 607,
         "h": 1321
+      }
+    },
+    "ZZ-DESKTOP-WORK": {
+      "oneplus_13t": {
+        "x": 33,
+        "y": 24,
+        "w": 606,
+        "h": 1316
       }
     }
   }
