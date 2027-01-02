@@ -73,7 +73,7 @@
       "orientation": "portrait",
       "aspect_min": 0.36,
       "aspect_max": 0.65,
-      "turn_screen_off": true,
+      "turn_screen_off": false,
       "auto_re_off_after_wake": true,
       "sleep_visual_enabled": true,
       "visual_mode": "capsule_dock",
@@ -106,16 +106,16 @@
   "window_layouts": {
     "ZZ-DESKTOP-HOME": {
       "realme_q3_pro": {
-        "x": 661,
+        "x": 658,
         "y": 934,
-        "w": 907,
+        "w": 913,
         "h": 411
       },
       "oneplus_13t": {
         "x": 26,
-        "y": 23,
+        "y": 26,
         "w": 607,
-        "h": 1321
+        "h": 1318
       }
     },
     "ZZ-DESKTOP-WORK": {

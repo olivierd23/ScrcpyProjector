@@ -1,5 +1,7 @@
-# 本地备份与缓存
+# 本地备份、状态文档与缓存
 _backup_old/
+PROJECT_STATE.md
+CHANGELOG.md
 __pycache__/
 *.py[cod]
 *.log
